@@ -12,6 +12,7 @@ import { flattenCalleeName } from "../../utils/flatten-callee-name.js";
 import { getCalleeName } from "../../utils/get-callee-name.js";
 import { getStaticObjectPropertyValue } from "../../utils/get-static-object-property-value.js";
 import { getStaticPropertyKeyName } from "../../utils/get-static-property-key-name.js";
+import { getStaticPropertyName } from "../../utils/get-static-property-name.js";
 import { resolveConstIdentifierAlias } from "../../utils/resolve-const-identifier-alias.js";
 import { resolveZustandStoreFactoryCall } from "../../utils/resolve-zustand-api.js";
 import { singleExpressionPredicateBody } from "../../utils/single-expression-predicate-body.js";
@@ -37,6 +38,7 @@ const MUTATION_LIFECYCLE_CALLBACK_NAMES = new Set([
   "onMutate",
 ]);
 const FULL_PAGE_NAVIGATION_METHODS = new Set(["assign", "reload", "replace"]);
+const ARRAY_CALLBACK_ITERATION_METHODS = new Set(["forEach", "map", "flatMap"]);
 const EXTERNAL_STORE_WRITE_METHOD = "setState";
 const MAX_HELPER_RESOLUTION_DEPTH = 3;
 
@@ -325,51 +327,80 @@ const mutationFnCalleeName = (
   return calleeSegments[calleeSegments.length - 1] ?? null;
 };
 
+const unwrapBoundCallable = (expression: EsTreeNode): EsTreeNode | null => {
+  const unwrappedExpression = stripParenExpression(expression);
+  if (!isNodeOfType(unwrappedExpression, "CallExpression") || unwrappedExpression.optional) {
+    return null;
+  }
+  const callee = stripParenExpression(unwrappedExpression.callee);
+  if (
+    !isNodeOfType(callee, "MemberExpression") ||
+    callee.optional ||
+    getStaticPropertyName(callee) !== "bind"
+  ) {
+    return null;
+  }
+  return unwrapBoundCallable(callee.object) ?? stripParenExpression(callee.object);
+};
+
 interface CacheUpdateDetector {
   hasCacheUpdateWithin: (root: EsTreeNode) => boolean;
 }
 
 const createCacheUpdateDetector = (scopes: ScopeAnalysis): CacheUpdateDetector => {
-  const visitedHelperNodes = new Set<EsTreeNode>();
+  const helperCacheUpdateResults = new Map<EsTreeNode, boolean>();
 
   const doesCallableSyncCache = (callableNode: EsTreeNode, remainingDepth: number): boolean => {
-    if (isNodeOfType(callableNode, "Identifier")) {
+    const unwrappedCallable = stripParenExpression(callableNode);
+    if (isNodeOfType(unwrappedCallable, "Identifier")) {
       // `const { setQueryData } = useQueryClient()` then a bare
       // `setQueryData(...)` — the binding must actually come from the query
       // cache: a bare `clear()` from `useForm()` still flags.
       if (
-        QUERY_CACHE_UPDATE_METHODS.has(callableNode.name) &&
-        isBindingFromQueryCacheHook(callableNode, scopes)
+        QUERY_CACHE_UPDATE_METHODS.has(unwrappedCallable.name) &&
+        isBindingFromQueryCacheHook(unwrappedCallable, scopes)
       ) {
         return true;
       }
-      const resolvedSymbol = scopes.referenceFor(callableNode)?.resolvedSymbol;
-      const helperBody = getFunctionBody(resolvedSymbol?.initializer ?? null);
+      const resolvedSymbol = scopes.referenceFor(unwrappedCallable)?.resolvedSymbol;
+      const helperInitializer = resolvedSymbol?.initializer ?? null;
+      const helperBody = getFunctionBody(helperInitializer);
       if (helperBody) {
-        if (remainingDepth <= 0 || visitedHelperNodes.has(helperBody)) return false;
-        visitedHelperNodes.add(helperBody);
-        return hasCacheUpdateWithin(helperBody, remainingDepth - 1);
+        const cachedResult = helperCacheUpdateResults.get(helperBody);
+        if (cachedResult !== undefined) return cachedResult;
+        if (remainingDepth <= 0) return false;
+        helperCacheUpdateResults.set(helperBody, false);
+        const didSyncCache = hasCacheUpdateWithin(helperBody, remainingDepth - 1);
+        helperCacheUpdateResults.set(helperBody, didSyncCache);
+        return didSyncCache;
+      }
+      if (helperInitializer) {
+        const boundCallable = unwrapBoundCallable(helperInitializer);
+        if (boundCallable) {
+          if (remainingDepth <= 0) return false;
+          return doesCallableSyncCache(boundCallable, remainingDepth - 1);
+        }
       }
       // No same-file body to inspect (import / hook result / prop): trust
       // the name.
       return (
-        CACHE_SYNC_CALLABLE_NAME_PATTERN.test(callableNode.name) ||
-        isDelegatedCompletionCallbackName(callableNode.name)
+        CACHE_SYNC_CALLABLE_NAME_PATTERN.test(unwrappedCallable.name) ||
+        isDelegatedCompletionCallbackName(unwrappedCallable.name)
       );
     }
 
     if (
-      isNodeOfType(callableNode, "MemberExpression") &&
-      isNodeOfType(callableNode.property, "Identifier") &&
-      !callableNode.computed
+      isNodeOfType(unwrappedCallable, "MemberExpression") &&
+      isNodeOfType(unwrappedCallable.property, "Identifier") &&
+      !unwrappedCallable.computed
     ) {
-      const memberMethodName = callableNode.property.name;
+      const memberMethodName = unwrappedCallable.property.name;
       if (QUERY_CACHE_UPDATE_METHODS.has(memberMethodName)) return true;
       // A bare `.invalidate()` verb only counts when the receiver chain is
       // rooted in a `useQueryClient()` / `use*Utils()` binding, so
       // `session.invalidate()` still flags.
       if (memberMethodName === TRPC_UTILS_INVALIDATE_METHOD) {
-        const rootIdentifier = findMemberChainRootIdentifier(callableNode.object);
+        const rootIdentifier = findMemberChainRootIdentifier(unwrappedCallable.object);
         return Boolean(rootIdentifier && isBindingFromQueryCacheHook(rootIdentifier, scopes));
       }
       return CACHE_SYNC_CALLABLE_NAME_PATTERN.test(memberMethodName);
@@ -378,25 +409,89 @@ const createCacheUpdateDetector = (scopes: ScopeAnalysis): CacheUpdateDetector =
     return false;
   };
 
+  const doesCallbackArgumentSyncCache = (
+    callbackExpression: EsTreeNode,
+    remainingDepth: number,
+  ): boolean => {
+    const unwrappedCallback = stripParenExpression(callbackExpression);
+    if (isNodeOfType(unwrappedCallback, "ConditionalExpression")) {
+      return (
+        doesCallbackArgumentSyncCache(unwrappedCallback.consequent, remainingDepth) &&
+        doesCallbackArgumentSyncCache(unwrappedCallback.alternate, remainingDepth)
+      );
+    }
+    const boundCallable = unwrapBoundCallable(unwrappedCallback);
+    if (boundCallable) {
+      return doesCallableSyncCache(boundCallable, remainingDepth);
+    }
+    if (
+      isNodeOfType(unwrappedCallback, "Identifier") ||
+      isNodeOfType(unwrappedCallback, "MemberExpression")
+    ) {
+      return doesCallableSyncCache(unwrappedCallback, remainingDepth);
+    }
+    return false;
+  };
+
+  const isEmptyArrayExpression = (expression: EsTreeNode): boolean => {
+    const candidate = stripParenExpression(expression);
+    if (isNodeOfType(candidate, "ArrayExpression")) return candidate.elements.length === 0;
+    if (!isNodeOfType(candidate, "Identifier")) return false;
+    const symbol = resolveConstIdentifierAlias(candidate, scopes);
+    if (symbol?.kind !== "const" || !symbol.initializer) return false;
+    const initializer = stripParenExpression(symbol.initializer);
+    return isNodeOfType(initializer, "ArrayExpression") && initializer.elements.length === 0;
+  };
+
+  const isArrayIterationCacheUpdate = (
+    callExpression: EsTreeNodeOfType<"CallExpression">,
+    remainingDepth: number,
+  ): boolean => {
+    if (callExpression.optional) return false;
+    const callee = stripParenExpression(callExpression.callee);
+    if (
+      !isNodeOfType(callee, "MemberExpression") ||
+      callee.computed ||
+      callee.optional ||
+      !isNodeOfType(callee.property, "Identifier") ||
+      !ARRAY_CALLBACK_ITERATION_METHODS.has(callee.property.name)
+    ) {
+      return false;
+    }
+    if (isEmptyArrayExpression(callee.object)) {
+      return false;
+    }
+    const callbackArgument = callExpression.arguments?.[0];
+    if (!callbackArgument || isNodeOfType(callbackArgument, "SpreadElement")) {
+      return false;
+    }
+    return doesCallbackArgumentSyncCache(callbackArgument, remainingDepth);
+  };
+
   const nodeIndicatesCacheUpdate = (node: EsTreeNode, remainingDepth: number): boolean => {
     if (isFullPageNavigation(node)) return true;
 
     if (isNodeOfType(node, "CallExpression")) {
       if (doesCallableSyncCache(node.callee, remainingDepth)) return true;
+      if (isArrayIterationCacheUpdate(node, remainingDepth)) return true;
       if (isExternalStoreResyncFromServer(node, scopes)) return true;
       // Handing the query client to a helper (`fetchDetails(queryClient)`)
       // delegates the cache update to it.
       return (node.arguments ?? []).some((argument) => isQueryClientValue(argument, scopes));
     }
 
-    // `onSuccess: invalidate` — a lifecycle callback passed by reference.
+    // `onSuccess: invalidate` or `onSettled: settle.bind(...)` — a lifecycle
+    // callback passed by reference or partial application.
     if (
       isNodeOfType(node, "Property") &&
       isNodeOfType(node.key, "Identifier") &&
-      MUTATION_LIFECYCLE_CALLBACK_NAMES.has(node.key.name) &&
-      (isNodeOfType(node.value, "Identifier") || isNodeOfType(node.value, "MemberExpression"))
+      MUTATION_LIFECYCLE_CALLBACK_NAMES.has(node.key.name)
     ) {
-      return doesCallableSyncCache(node.value, remainingDepth);
+      const boundCallable = unwrapBoundCallable(node.value);
+      if (boundCallable) return doesCallableSyncCache(boundCallable, remainingDepth);
+      if (isNodeOfType(node.value, "Identifier") || isNodeOfType(node.value, "MemberExpression")) {
+        return doesCallableSyncCache(node.value, remainingDepth);
+      }
     }
 
     return false;

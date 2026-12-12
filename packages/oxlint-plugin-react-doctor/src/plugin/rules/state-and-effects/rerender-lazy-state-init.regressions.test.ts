@@ -460,3 +460,131 @@ describe("cheap primitive string conversion", () => {
     expect(result.diagnostics).toHaveLength(1);
   });
 });
+
+describe("bound lazy initializer functions", () => {
+  it.each([
+    [
+      "local function declaration",
+      "function buildMachine(config: unknown) { return createHeavyMachine(config); }",
+      "useState(buildMachine.bind(undefined, config));",
+    ],
+    [
+      "generic const arrow function with type instantiation",
+      "const build = <T,>(config: T) => createHeavyMachine(config);",
+      "useState((build<Config>).bind(undefined, config));",
+    ],
+    [
+      "inline arrow function",
+      "",
+      "useState(((value: unknown) => createHeavyMachine(value)).bind(undefined, config));",
+    ],
+    [
+      "chained bind on a local function",
+      "const build = (first: unknown, second: unknown) => createHeavyMachine(first, second);",
+      "useState(build.bind(undefined, config).bind(undefined, extra));",
+    ],
+    [
+      "local object method proven to be a function",
+      "const factory = { build: (value: unknown) => createHeavyMachine(value) };",
+      "useState(factory.build.bind(factory, config));",
+    ],
+    [
+      "bound function receiving a trivial Date getter or hook result",
+      "const build = (timestamp: number, theme: string) => createHeavyMachine(timestamp, theme);",
+      "useState(build.bind(undefined, Date.now(), useContext(ThemeContext)));",
+    ],
+  ])("stays silent for %s", (_name, preamble, statement) => {
+    const result = runRule(
+      rerenderLazyStateInit,
+      `import { useContext, useState } from "react";
+      ${preamble}
+      function Panel({ config, extra }: { config: unknown; extra: unknown }) {
+        const [value] = ${statement}
+        return <span>{String(value)}</span>;
+      }`,
+    );
+    expect(result.parseErrors).toEqual([]);
+    expect(result.diagnostics).toEqual([]);
+  });
+
+  it.each([
+    [
+      "eager call passed as a bound argument",
+      "const build = (rows: unknown) => createHeavyMachine(rows);",
+      "useState(build.bind(undefined, makeBigArray(config)));",
+    ],
+    [
+      "eager call after a trivial argument in bind",
+      "const build = (timestamp: number, rows: unknown) => createHeavyMachine(timestamp, rows);",
+      "useState(build.bind(undefined, Date.now(), makeBigArray(config)));",
+    ],
+    [
+      "eager call spread into bind arguments",
+      "const build = (...args: unknown[]) => createHeavyMachine(args);",
+      "useState(build.bind(undefined, ...makeBigArray(config)));",
+    ],
+    [
+      "eager call inside chained bind arguments",
+      "const build = (first: unknown, second: unknown) => createHeavyMachine(first, second);",
+      "useState(build.bind(undefined, config).bind(undefined, makeBigArray(extra)));",
+    ],
+    [
+      "immediately invoked bound function",
+      "const build = (value: unknown) => createHeavyMachine(value);",
+      "useState(build.bind(undefined, config)());",
+    ],
+    [
+      "eager call via Function.prototype.call",
+      "const build = (value: unknown) => createHeavyMachine(value);",
+      "useState(build.call(undefined, config));",
+    ],
+    [
+      "eager call via Function.prototype.apply",
+      "const build = (value: unknown) => createHeavyMachine(value);",
+      "useState(build.apply(undefined, [config]));",
+    ],
+    [
+      "unproven object with a bind method",
+      "const socket = { bind: (value: unknown) => openSocket(value) };",
+      "useState(socket.bind(config));",
+    ],
+    ["parameter with an unknown bind method", "", "useState(config.bind(extra));"],
+    [
+      "eager factory call before bind",
+      "const makeBuilder = (value: unknown) => () => createHeavyMachine(value);",
+      'useState(makeBuilder("eager").bind(undefined));',
+    ],
+    [
+      "optional bind call",
+      "const build = (value: unknown) => createHeavyMachine(value);",
+      "useState(build.bind?.(undefined, config));",
+    ],
+    [
+      "member read off a bound function",
+      "const build = (value: unknown) => createHeavyMachine(value);",
+      "useState(build.bind(undefined, config).name);",
+    ],
+    [
+      "mutated own bind property on the local function",
+      "const build = (value: unknown) => createHeavyMachine(value); build.bind = customBind;",
+      "useState(build.bind(undefined, config));",
+    ],
+    [
+      "mutated Function.prototype.bind",
+      "const build = (value: unknown) => createHeavyMachine(value); Function.prototype.bind = customBind;",
+      "useState(build.bind(undefined, config));",
+    ],
+  ])("preserves the warning for %s", (_name, preamble, statement) => {
+    const result = runRule(
+      rerenderLazyStateInit,
+      `import { useState } from "react";
+      ${preamble}
+      function Panel({ config, extra }: { config: { bind: (value: unknown) => unknown }; extra: unknown }) {
+        const [value] = ${statement}
+        return <span>{String(value)}</span>;
+      }`,
+    );
+    expect(result.parseErrors).toEqual([]);
+    expect(result.diagnostics).toHaveLength(1);
+  });
+});

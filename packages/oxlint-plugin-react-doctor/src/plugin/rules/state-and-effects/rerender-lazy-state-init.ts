@@ -6,12 +6,18 @@ import { findTransparentExpressionRoot } from "../../utils/find-transparent-expr
 import { getImportedName } from "../../utils/get-imported-name.js";
 import { getStaticPropertyName } from "../../utils/get-static-property-name.js";
 import { getValueImportSource } from "../../utils/get-value-import-declaration.js";
-import { hasPossibleStaticPropertyMutationOrEscape } from "../../utils/has-static-property-write-before.js";
+import {
+  hasPossibleStaticPropertyMutationOrEscape,
+  hasPossibleStaticPropertyWrite,
+} from "../../utils/has-static-property-write-before.js";
+import { isFunctionLike } from "../../utils/is-function-like.js";
 import { isReactNamespaceImport } from "../../utils/is-react-api-call.js";
 import { isReactHookCall } from "../../utils/is-react-hook-call.js";
 import { isReactHookName } from "../../utils/is-react-hook-name.js";
 import { isSymbolReadOnly } from "../../utils/is-symbol-read-only.js";
+import { resolveExactLocalFunction } from "../../utils/resolve-exact-local-function.js";
 import type { RuleContext } from "../../utils/rule-context.js";
+import type { ScopeAnalysis } from "../../semantic/scope-analysis.js";
 import { isNodeOfType } from "../../utils/is-node-of-type.js";
 import { stripParenExpression } from "../../utils/strip-paren-expression.js";
 import type { EsTreeNodeOfType } from "../../utils/es-tree-node-of-type.js";
@@ -151,6 +157,213 @@ const hasClosedUseContextProvider = (context: RuleContext): boolean => {
   return isClosed;
 };
 
+const functionPrototypeBindWriteByProgram = new WeakMap<EsTreeNode, boolean>();
+
+const isGlobalFunctionPrototypeExpression = (
+  expression: EsTreeNode,
+  scopes: ScopeAnalysis,
+): boolean => {
+  const candidate = stripParenExpression(expression);
+  if (
+    !isNodeOfType(candidate, "MemberExpression") ||
+    getStaticPropertyName(candidate) !== "prototype"
+  ) {
+    return false;
+  }
+  const object = stripParenExpression(candidate.object);
+  return (
+    isNodeOfType(object, "Identifier") &&
+    object.name === "Function" &&
+    scopes.isGlobalReference(object)
+  );
+};
+
+const hasFunctionPrototypeBindMutation = (context: RuleContext): boolean => {
+  const program = context.scopes.rootScope.node;
+  const cached = functionPrototypeBindWriteByProgram.get(program);
+  if (cached !== undefined) return cached;
+  let didMutate = false;
+  walkAst(program, (candidate) => {
+    if (didMutate) return false;
+    if (isNodeOfType(candidate, "AssignmentExpression")) {
+      const target = stripParenExpression(candidate.left);
+      if (
+        isNodeOfType(target, "MemberExpression") &&
+        isGlobalFunctionPrototypeExpression(target.object, context.scopes)
+      ) {
+        const propertyName = getStaticPropertyName(target);
+        if (propertyName === null || propertyName === "bind") {
+          didMutate = true;
+          return false;
+        }
+      }
+    } else if (isNodeOfType(candidate, "CallExpression")) {
+      const callee = stripParenExpression(candidate.callee);
+      if (
+        isNodeOfType(callee, "MemberExpression") &&
+        getStaticPropertyName(callee) === "defineProperty" &&
+        candidate.arguments[0] &&
+        isGlobalFunctionPrototypeExpression(candidate.arguments[0], context.scopes)
+      ) {
+        didMutate = true;
+        return false;
+      }
+    }
+  });
+  functionPrototypeBindWriteByProgram.set(program, didMutate);
+  return didMutate;
+};
+
+const isProvenBoundFunctionCall = (
+  callExpression: EsTreeNodeOfType<"CallExpression">,
+  scopes: ScopeAnalysis,
+  depth = 0,
+): boolean => {
+  if (depth > EAGER_CALL_RESOLUTION_DEPTH_LIMIT || callExpression.optional) return false;
+  const callee = stripParenExpression(callExpression.callee);
+  if (
+    !isNodeOfType(callee, "MemberExpression") ||
+    callee.optional ||
+    getStaticPropertyName(callee) !== "bind"
+  ) {
+    return false;
+  }
+  const receiver = stripParenExpression(callee.object);
+  if (isFunctionLike(receiver)) return true;
+  if (isNodeOfType(receiver, "CallExpression")) {
+    return isProvenBoundFunctionCall(receiver, scopes, depth + 1);
+  }
+  if (isNodeOfType(receiver, "Identifier")) {
+    return (
+      resolveExactLocalFunction(receiver, scopes) !== null &&
+      !hasPossibleStaticPropertyWrite(receiver, "bind", scopes)
+    );
+  }
+  if (isNodeOfType(receiver, "MemberExpression")) {
+    return resolveExactLocalFunction(receiver, scopes) !== null;
+  }
+  return false;
+};
+
+const collectBoundCallArgumentExpressions = (
+  callExpression: EsTreeNodeOfType<"CallExpression">,
+): EsTreeNode[] => {
+  const collectedArguments: EsTreeNode[] = [];
+  let current: EsTreeNodeOfType<"CallExpression"> | null = callExpression;
+  let depth = 0;
+  while (current && depth <= EAGER_CALL_RESOLUTION_DEPTH_LIMIT) {
+    for (const argument of current.arguments ?? []) {
+      collectedArguments.push(
+        isNodeOfType(argument, "SpreadElement") ? argument.argument : argument,
+      );
+    }
+    const callee = stripParenExpression(current.callee);
+    const receiver = isNodeOfType(callee, "MemberExpression")
+      ? stripParenExpression(callee.object)
+      : null;
+    current = receiver && isNodeOfType(receiver, "CallExpression") ? receiver : null;
+    depth += 1;
+  }
+  return collectedArguments;
+};
+
+const reportIfEagerInitializerCall = (
+  initializer: EsTreeNodeOfType<"CallExpression">,
+  context: RuleContext,
+): boolean => {
+  const callee = initializer.callee;
+  const memberPropertyName =
+    isNodeOfType(callee, "MemberExpression") &&
+    (isNodeOfType(callee.property, "Identifier") ||
+      isNodeOfType(callee.property, "PrivateIdentifier"))
+      ? callee.property.name
+      : null;
+  const calleeIsIdentifier = isNodeOfType(callee, "Identifier");
+  const calleeName = calleeIsIdentifier ? callee.name : (memberPropertyName ?? "fn");
+
+  if (TRIVIAL_INITIALIZER_NAMES.has(calleeName)) return false;
+  if (
+    isNodeOfType(callee, "MemberExpression") &&
+    !callee.computed &&
+    memberPropertyName === "toString" &&
+    initializer.arguments.length === 0 &&
+    isCheapPrimitiveValue(callee.object, context.scopes, EAGER_CALL_RESOLUTION_DEPTH_LIMIT)
+  ) {
+    return false;
+  }
+  if (
+    memberPropertyName &&
+    (initializer.arguments ?? []).length === 0 &&
+    TRIVIAL_DATE_GETTER_NAMES.has(memberPropertyName)
+  ) {
+    return false;
+  }
+
+  // `useState(useContext(Ctx))` / `useState(React.useContext(Ctx))` /
+  // `useState(useLocalStorageDefault(...))` captures another hook's value.
+  // Wrapping it in a lazy initializer (`useState(() => useContext(Ctx))`)
+  // would call a hook conditionally — an illegal rules-of-hooks violation.
+  // Skip hook-shaped callees (identifier or member form), matching the
+  // sibling `rerender-lazy-ref-init`.
+  if (isReactHookName(calleeName)) return false;
+  if (calleeIsIdentifier) {
+    const symbol = context.scopes.symbolFor(callee);
+    if (
+      symbol &&
+      isNodeOfType(symbol.declarationNode, "ImportSpecifier") &&
+      getValueImportSource(symbol) === "react" &&
+      isSymbolReadOnly(symbol)
+    ) {
+      const hookName = getImportedName(symbol.declarationNode);
+      if (
+        hookName &&
+        BUILTIN_HOOK_NAMES.has(hookName) &&
+        (!initializer.optional ||
+          (hookName === "useContext" && hasClosedUseContextProvider(context))) &&
+        !context.scopes.rootScope.symbols.some(
+          (candidate) =>
+            isReactNamespaceImport(candidate.bindingIdentifier, context.scopes) &&
+            hasPossibleStaticPropertyMutationOrEscape(
+              candidate.bindingIdentifier,
+              hookName,
+              context.scopes,
+            ),
+        )
+      ) {
+        return false;
+      }
+    }
+  }
+
+  if (
+    !initializer.optional &&
+    isNodeOfType(callee, "MemberExpression") &&
+    callee.computed &&
+    !callee.optional &&
+    isNodeOfType(callee.property, "Literal") &&
+    callee.property.value === "useContext" &&
+    isNodeOfType(callee.object, "Identifier")
+  ) {
+    const symbol = context.scopes.symbolFor(callee.object);
+    if (
+      symbol &&
+      (isNodeOfType(symbol.declarationNode, "ImportDefaultSpecifier") ||
+        isNodeOfType(symbol.declarationNode, "ImportNamespaceSpecifier")) &&
+      getValueImportSource(symbol) === "react" &&
+      hasClosedUseContextProvider(context)
+    ) {
+      return false;
+    }
+  }
+
+  const callDescription = `${calleeName}()`;
+  context.report({
+    node: initializer,
+    message: `useState(${callDescription}) re-runs ${callDescription} on every render & throws the result away.`,
+  });
+  return true;
+};
+
 export const rerenderLazyStateInit = defineRule({
   diffScope: "function",
   id: "rerender-lazy-state-init",
@@ -163,97 +376,22 @@ export const rerenderLazyStateInit = defineRule({
   create: (context: RuleContext) => ({
     CallExpression(node: EsTreeNodeOfType<"CallExpression">) {
       if (!isReactHookCall(node, "useState", context.scopes) || !node.arguments?.length) return;
-      const initializer = findEagerInitializerCall(node.arguments[0] as EsTreeNode);
+      const initialStateArgument = node.arguments[0] as EsTreeNode;
+      const firstArgument = stripParenExpression(initialStateArgument);
+      if (
+        isNodeOfType(firstArgument, "CallExpression") &&
+        isProvenBoundFunctionCall(firstArgument, context.scopes) &&
+        !hasFunctionPrototypeBindMutation(context)
+      ) {
+        for (const boundArgument of collectBoundCallArgumentExpressions(firstArgument)) {
+          const argumentCall = findEagerInitializerCall(boundArgument);
+          if (argumentCall && reportIfEagerInitializerCall(argumentCall, context)) return;
+        }
+        return;
+      }
+      const initializer = findEagerInitializerCall(initialStateArgument);
       if (!initializer) return;
-
-      const callee = initializer.callee;
-      const memberPropertyName =
-        isNodeOfType(callee, "MemberExpression") &&
-        (isNodeOfType(callee.property, "Identifier") ||
-          isNodeOfType(callee.property, "PrivateIdentifier"))
-          ? callee.property.name
-          : null;
-      const calleeIsIdentifier = isNodeOfType(callee, "Identifier");
-      const calleeName = calleeIsIdentifier ? callee.name : (memberPropertyName ?? "fn");
-
-      if (TRIVIAL_INITIALIZER_NAMES.has(calleeName)) return;
-      if (
-        isNodeOfType(callee, "MemberExpression") &&
-        !callee.computed &&
-        memberPropertyName === "toString" &&
-        initializer.arguments.length === 0 &&
-        isCheapPrimitiveValue(callee.object, context.scopes, EAGER_CALL_RESOLUTION_DEPTH_LIMIT)
-      )
-        return;
-      if (
-        memberPropertyName &&
-        (initializer.arguments ?? []).length === 0 &&
-        TRIVIAL_DATE_GETTER_NAMES.has(memberPropertyName)
-      ) {
-        return;
-      }
-
-      // `useState(useContext(Ctx))` / `useState(React.useContext(Ctx))` /
-      // `useState(useLocalStorageDefault(...))` captures another hook's value.
-      // Wrapping it in a lazy initializer (`useState(() => useContext(Ctx))`)
-      // would call a hook conditionally — an illegal rules-of-hooks violation.
-      // Skip hook-shaped callees (identifier or member form), matching the
-      // sibling `rerender-lazy-ref-init`.
-      if (isReactHookName(calleeName)) return;
-      if (calleeIsIdentifier) {
-        const symbol = context.scopes.symbolFor(callee);
-        if (
-          symbol &&
-          isNodeOfType(symbol.declarationNode, "ImportSpecifier") &&
-          getValueImportSource(symbol) === "react" &&
-          isSymbolReadOnly(symbol)
-        ) {
-          const hookName = getImportedName(symbol.declarationNode);
-          if (
-            hookName &&
-            BUILTIN_HOOK_NAMES.has(hookName) &&
-            (!initializer.optional ||
-              (hookName === "useContext" && hasClosedUseContextProvider(context))) &&
-            !context.scopes.rootScope.symbols.some(
-              (candidate) =>
-                isReactNamespaceImport(candidate.bindingIdentifier, context.scopes) &&
-                hasPossibleStaticPropertyMutationOrEscape(
-                  candidate.bindingIdentifier,
-                  hookName,
-                  context.scopes,
-                ),
-            )
-          )
-            return;
-        }
-      }
-
-      if (
-        !initializer.optional &&
-        isNodeOfType(callee, "MemberExpression") &&
-        callee.computed &&
-        !callee.optional &&
-        isNodeOfType(callee.property, "Literal") &&
-        callee.property.value === "useContext" &&
-        isNodeOfType(callee.object, "Identifier")
-      ) {
-        const symbol = context.scopes.symbolFor(callee.object);
-        if (
-          symbol &&
-          (isNodeOfType(symbol.declarationNode, "ImportDefaultSpecifier") ||
-            isNodeOfType(symbol.declarationNode, "ImportNamespaceSpecifier")) &&
-          getValueImportSource(symbol) === "react" &&
-          hasClosedUseContextProvider(context)
-        ) {
-          return;
-        }
-      }
-
-      const callDescription = `${calleeName}()`;
-      context.report({
-        node: initializer,
-        message: `useState(${callDescription}) re-runs ${callDescription} on every render & throws the result away.`,
-      });
+      reportIfEagerInitializerCall(initializer, context);
     },
   }),
 });

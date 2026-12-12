@@ -567,4 +567,137 @@ describe("tanstack-query/query-mutation-missing-invalidation — regressions", (
     expect(result.parseErrors).toEqual([]);
     expect(result.diagnostics).toHaveLength(1);
   });
+
+  it("stays silent when onSettled binds a same-file helper that invalidates and resets via array callbacks", () => {
+    const result = runRule(
+      queryMutationMissingInvalidation,
+      `import { useMutation } from "@tanstack/react-query";
+      import { queries } from "./queries";
+
+      const invalidate = (filters: { queryKey: string[] }) => queries.invalidateQueries(filters);
+      const reset = (filters: { queryKey: string[] }) => queries.resetQueries(filters);
+      const refresh = (locations: { queryKey: string[] }[], reader: { reset?: boolean }) =>
+        locations.map(reader.reset ? reset : invalidate);
+      const settle = (reads: { reset?: boolean }[], locations: { queryKey: string[] }[]) =>
+        Promise.all(reads.flatMap(refresh.bind(undefined, locations)));
+
+      export function useWrite(
+        operation: () => Promise<void>,
+        reads: { reset?: boolean }[],
+        locations: { queryKey: string[] }[],
+      ) {
+        return useMutation(
+          {
+            mutationFn: operation,
+            onSettled: settle.bind(undefined, reads, locations),
+          },
+          queries,
+        );
+      }`,
+    );
+    expect(result.parseErrors).toEqual([]);
+    expect(result.diagnostics).toHaveLength(0);
+  });
+
+  it("stays silent when onError passes a same-file rollback helper iterating with forEach", () => {
+    const result = runRule(
+      queryMutationMissingInvalidation,
+      `import { useMutation } from "@tanstack/react-query";
+      import { queries } from "./queries";
+
+      const restore = ({ key, value }: { key: string[]; value: unknown }) =>
+        queries.setQueryData(key, value);
+      const rollback = (_error: Error, _vars: unknown, kept: { key: string[]; value: unknown }[] | undefined) =>
+        (kept ?? []).forEach(restore);
+
+      export function useOptimisticWrite(operation: () => Promise<void>) {
+        return useMutation({ mutationFn: operation, onError: rollback }, queries);
+      }`,
+    );
+    expect(result.parseErrors).toEqual([]);
+    expect(result.diagnostics).toHaveLength(0);
+  });
+
+  it("stays silent when onSuccess binds queryClient.invalidateQueries directly", () => {
+    const result = runRule(
+      queryMutationMissingInvalidation,
+      `import { useMutation, useQueryClient } from "@tanstack/react-query";
+      export function useDeleteItem() {
+        const queryClient = useQueryClient();
+        return useMutation({
+          mutationFn: (id: string) => api.deleteItem(id),
+          onSuccess: queryClient.invalidateQueries.bind(queryClient, { queryKey: ["items"] }),
+        });
+      }`,
+    );
+    expect(result.parseErrors).toEqual([]);
+    expect(result.diagnostics).toHaveLength(0);
+  });
+
+  it.each([
+    [
+      "a bound helper that does not update the query cache",
+      `import { useMutation } from "@tanstack/react-query";
+      const cleanup = (id: string) => console.log(id);
+      export function useDeleteItem(id: string) {
+        return useMutation({
+          mutationFn: () => api.deleteItem(id),
+          onSettled: cleanup.bind(undefined, id),
+        });
+      }`,
+    ],
+    [
+      "an arrow callback returning an uninvoked bound helper",
+      `import { useMutation, useQueryClient } from "@tanstack/react-query";
+      export function useDeleteItem() {
+        const queryClient = useQueryClient();
+        const sync = () => queryClient.invalidateQueries({ queryKey: ["items"] });
+        return useMutation({
+          mutationFn: (id: string) => api.deleteItem(id),
+          onSuccess: () => sync.bind(undefined),
+        });
+      }`,
+    ],
+    [
+      "an array iteration with one non-invalidating ternary branch",
+      `import { useMutation } from "@tanstack/react-query";
+      import { queries } from "./queries";
+      const invalidate = (filters: { queryKey: string[] }) => queries.invalidateQueries(filters);
+      const noop = () => undefined;
+      export function useDeleteItem(filters: { queryKey: string[] }[], shouldSync: boolean) {
+        return useMutation({
+          mutationFn: (id: string) => api.deleteItem(id),
+          onSettled: () => filters.map(shouldSync ? invalidate : noop),
+        });
+      }`,
+    ],
+    [
+      "an empty array literal iterating over an invalidator",
+      `import { useMutation } from "@tanstack/react-query";
+      import { queries } from "./queries";
+      const invalidate = (filters: { queryKey: string[] }) => queries.invalidateQueries(filters);
+      export function useDeleteItem() {
+        return useMutation({
+          mutationFn: (id: string) => api.deleteItem(id),
+          onSettled: () => [].forEach(invalidate),
+        });
+      }`,
+    ],
+    [
+      "pushing an invalidator into an array without calling it",
+      `import { useMutation } from "@tanstack/react-query";
+      import { queries } from "./queries";
+      const invalidate = (filters: { queryKey: string[] }) => queries.invalidateQueries(filters);
+      export function useDeleteItem(pending: unknown[]) {
+        return useMutation({
+          mutationFn: (id: string) => api.deleteItem(id),
+          onSettled: () => pending.push(invalidate),
+        });
+      }`,
+    ],
+  ] as const)("still flags %s", (_name, source) => {
+    const result = runRule(queryMutationMissingInvalidation, source);
+    expect(result.parseErrors).toEqual([]);
+    expect(result.diagnostics).toHaveLength(1);
+  });
 });
